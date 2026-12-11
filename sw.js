@@ -1,12 +1,12 @@
-/* NutriTrack AI - simple offline cache */
-const CACHE = 'nutritrack-v1';
+/* NutriTrack AI - offline cache */
+const CACHE = 'nutritrack-v2';
 const ASSETS = [
   './',
   './index.html',
   './manifest.webmanifest',
-  './icons/icon-192.png',
-  './icons/icon-512.png',
-  './icons/apple-touch-icon.png'
+  './icon-192.png',
+  './icon-512.png',
+  './apple-touch-icon.png'
 ];
 
 self.addEventListener('install', (event) => {
@@ -27,17 +27,31 @@ self.addEventListener('fetch', (event) => {
   const req = event.request;
   if (req.method !== 'GET') return;
 
-  // API 請求不走 cache（Gemini / Groq）
   const url = new URL(req.url);
-  if (
-    url.hostname.includes('googleapis.com') ||
-    url.hostname.includes('groq.com') ||
+  // AI API 請求不走 cache（Gemini / Groq）
+  if (url.hostname.includes('googleapis.com') && url.pathname.includes('generativelanguage')) return;
+  if (url.hostname.includes('groq.com')) return;
+
+  // CDN 靜態資源（Chart.js、Font Awesome、字型）：快取優先，離線也能開
+  const isCdn =
     url.hostname.includes('cdn.') ||
     url.hostname.includes('jsdelivr') ||
     url.hostname.includes('cloudflare') ||
-    url.hostname.includes('googleapis') ||
-    url.hostname.includes('gstatic')
-  ) {
+    url.hostname.includes('fonts.googleapis.com') ||
+    url.hostname.includes('fonts.gstatic.com');
+  if (isCdn) {
+    event.respondWith(
+      caches.match(req).then((cached) => {
+        if (cached) return cached;
+        return fetch(req).then((res) => {
+          if (res && (res.ok || res.type === 'opaque')) {
+            const clone = res.clone();
+            caches.open(CACHE).then((c) => c.put(req, clone));
+          }
+          return res;
+        });
+      })
+    );
     return;
   }
 
