@@ -637,7 +637,7 @@
                     <i class="fa-solid fa-sparkles"></i>
                     <span>AI 辨識結果（可微調）</span>
                 </h3>
-                <button onclick="closeModal('aiResultModal')" class="text-slate-400 hover:text-white"><i class="fa-solid fa-xmark text-base"></i></button>
+                <button onclick="cancelAIResult()" class="text-slate-400 hover:text-white"><i class="fa-solid fa-xmark text-base"></i></button>
             </div>
             <div class="space-y-3 text-xs">
                 <div>
@@ -665,7 +665,8 @@
                 <p id="aiErrorMsg" class="text-[11px] text-amber-400 hidden"></p>
             </div>
             <div class="flex space-x-2.5 pt-1">
-                <button onclick="closeModal('aiResultModal')" class="flex-1 bg-slate-800 hover:bg-slate-700 text-slate-300 py-2.5 rounded-xl text-xs transition">取消</button>
+                <button onclick="cancelAIResult()" class="flex-1 bg-slate-800 hover:bg-slate-700 text-slate-300 py-2.5 rounded-xl text-xs transition">取消</button>
+                <div id="aiItemsDetail" class="hidden text-[11px] leading-relaxed text-slate-300 bg-slate-900/80 border border-slate-700/80 rounded-xl p-3 whitespace-pre-line"></div>
                 <button onclick="addFromAIAndFavorite(false)" class="flex-1 bg-slate-700 hover:bg-slate-600 text-slate-200 py-2.5 rounded-xl text-xs transition border border-slate-600">加入並收藏</button>
                 <button onclick="addFromAIAndFavorite(true)" class="flex-1 bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-bold py-2.5 rounded-xl text-xs transition shadow-md shadow-emerald-500/20">加入今日</button>
             </div>
@@ -815,6 +816,8 @@
             ],
             currentImageBase64: null,
             pendingAIFood: null,
+            imageProcessing: false,
+            addingAI: false,
             editingLog: null    // { dateKey, index }
         };
 
@@ -1188,6 +1191,8 @@
             // 原始檔案太大也先嘗試壓縮，不直接拒絕
             const previewContainer = document.getElementById('imagePreviewContainer');
             const compressingEl = document.getElementById('imageCompressing');
+            state.imageProcessing = true;
+            document.getElementById('aiAnalyzeBtn').disabled = true;
             previewContainer.classList.remove('hidden');
             compressingEl.classList.remove('hidden');
             document.getElementById('photoLabel').innerText = '處理中...';
@@ -1200,6 +1205,8 @@
                         `${width}×${height} · ${sizeKB} KB · 已優化`;
                     document.getElementById('photoLabel').innerText = '已選照片';
                     compressingEl.classList.add('hidden');
+                    state.imageProcessing = false;
+                    document.getElementById('aiAnalyzeBtn').disabled = false;
                     showToast('照片已就緒，可直接分析');
                 })
                 .catch(err => {
@@ -1212,6 +1219,8 @@
                         document.getElementById('imageInfo').textContent = '原始圖片';
                         document.getElementById('photoLabel').innerText = '已選照片';
                         compressingEl.classList.add('hidden');
+                        state.imageProcessing = false;
+                        document.getElementById('aiAnalyzeBtn').disabled = false;
                     };
                     r.readAsDataURL(file);
                 });
@@ -1285,20 +1294,18 @@
                 return lp;
             }
             let prompt = `你是一位專業營養師，非常熟悉台灣、中式與日式料理的份量與熱量。
-請仔細觀察${hasImage ? '照片中的食物' : '描述'}，分析出：
-1. 食物名稱（盡量具體，例如「去皮雞腿便當 + 滷蛋」）
-2. 總熱量（kcal，整數）
-3. 總蛋白質（g，可小數）
-4. 總碳水化合物（g，可小數）
-5. 總脂肪（g，可小數）
-
+請仔細觀察${hasImage ? '這張照片中的食物' : '這段描述'}，只分析這一次的食物，不要包含任何其他餐點。
+分析步驟（務必照做）：
+1. 逐項列出每一種食物，估計份量（克數或常見單位）與烹調方式（炸/煎/滷/烤/蒸/水煮，油炸熱量明顯較高）
+2. 逐項估計熱量（kcal）、蛋白質、碳水、脂肪（g）
+3. 總數值 = 各項加總，不要直接猜總數
+參考錨點（台灣常見）：白飯1碗約280kcal/蛋白5g；滷雞腿1隻約250kcal/蛋白28g；炸雞腿1隻約350kcal；滷蛋1顆約75kcal/蛋白6g；燙青菜1份約50kcal；便當配菜約150-250kcal；珍珠奶茶大杯全糖約550kcal；無糖豆漿400ml約150kcal/蛋白14g；雞胸肉100g約165kcal/蛋白31g；麵條1份（熟）約350kcal；醬料/滷汁/湯頭的油與糖也要計入。
 注意：
-- 若照片中有多種食物，請加總後給出一個合理總名稱與總數值
-- 依常見台灣外食 / 家常份量估計
+- 看不清楚的份量用台灣外食常見份量估計，不要低估油脂與糖
 - 只回傳純 JSON，絕對不要 markdown 或多餘文字
 
 格式嚴格如下：
-{"name":"食物名稱","calories":數字,"protein":數字,"carbs":數字,"fat":數字}`;
+{"name":"總名稱（例如：去皮雞腿便當 + 滷蛋）","items":[{"name":"食物","amount":"份量如150g或1碗","calories":數字,"protein":數字,"carbs":數字,"fat":數字}],"calories":總熱量,"protein":總蛋白質,"carbs":總碳水,"fat":總脂肪}`;
             if (desc) prompt += `\n\n使用者補充描述：${desc}`;
             if (hasImage && !desc) prompt += `\n\n（使用者僅提供照片，請依視覺辨識）`;
             return prompt;
@@ -1312,12 +1319,24 @@
                 txt = txt.substring(firstBrace, lastBrace + 1);
             }
             const result = JSON.parse(txt);
+            const items = Array.isArray(result.items) ? result.items.map(it => ({
+                name: String(it.name || '食物'),
+                amount: String(it.amount || ''),
+                calories: Math.round(Number(it.calories) || 0),
+                protein: Math.round((Number(it.protein) || 0) * 10) / 10,
+                carbs: Math.round((Number(it.carbs) || 0) * 10) / 10,
+                fat: Math.round((Number(it.fat) || 0) * 10) / 10
+            })).filter(it => it.calories > 0) : [];
+            // 有逐項明細時以逐項加總為準，避免總數與明細對不起來
+            const sum = k => items.reduce((a, it) => a + it[k], 0);
+            const useItems = items.length > 0;
             return {
                 name: result.name || 'AI 辨識美食',
-                calories: Math.round(Number(result.calories) || 0),
-                protein: Math.round((Number(result.protein) || 0) * 10) / 10,
-                carbs: Math.round((Number(result.carbs) || 0) * 10) / 10,
-                fat: Math.round((Number(result.fat) || 0) * 10) / 10
+                items,
+                calories: Math.round(useItems ? sum('calories') : (Number(result.calories) || 0)),
+                protein: Math.round((useItems ? sum('protein') : (Number(result.protein) || 0)) * 10) / 10,
+                carbs: Math.round((useItems ? sum('carbs') : (Number(result.carbs) || 0)) * 10) / 10,
+                fat: Math.round((useItems ? sum('fat') : (Number(result.fat) || 0)) * 10) / 10
             };
         }
 
@@ -1348,7 +1367,7 @@
                     model: getGroqModel(),
                     messages: [{ role: 'user', content }],
                     temperature: 0.15,
-                    max_tokens: 512,
+                    max_tokens: 1024,
                     response_format: { type: 'json_object' }
                 })
             });
@@ -1422,6 +1441,7 @@
                 return;
             }
 
+            if (state.imageProcessing) { showToast('照片處理中，請稍候再分析', 'error'); return; }
             const desc = document.getElementById('aiDescription').value.trim();
             if (!desc && !state.currentImageBase64) {
                 showToast('請拍照、上傳照片，或輸入食物描述', 'error');
@@ -1455,6 +1475,7 @@
                 document.getElementById('aiEditPro').value = state.pendingAIFood.protein;
                 document.getElementById('aiEditCarbs').value = state.pendingAIFood.carbs;
                 document.getElementById('aiEditFat').value = state.pendingAIFood.fat;
+                showAIItemsDetail(result);
                 openModal('aiResultModal');
                 showToast((provider === 'groq' ? 'Groq' : 'Gemini') + ' 分析完成');
             } catch (e) {
@@ -1469,6 +1490,7 @@
                 document.getElementById('aiErrorMsg').textContent =
                     'AI 分析失敗：' + (e.message || '未知錯誤') + '。可改用另一個引擎（設定 → 切換 Groq/Gemini），或手動修改數值後加入。';
                 document.getElementById('aiErrorMsg').classList.remove('hidden');
+                showAIItemsDetail(null);
                 openModal('aiResultModal');
                 showToast('分析失敗，請手動調整或換引擎', 'error');
             } finally {
@@ -1477,8 +1499,36 @@
             }
         }
 
+        function showAIItemsDetail(result) {
+            const el = document.getElementById('aiItemsDetail');
+            if (!el) return;
+            if (!result || !result.items || result.items.length === 0) {
+                el.classList.add('hidden'); el.textContent = ''; return;
+            }
+            let txt = result.items.map(it =>
+                `・${it.name}${it.amount ? '（' + it.amount + '）' : ''}：${it.calories} kcal，蛋白 ${it.protein}g`
+            ).join('\n');
+            const macroKcal = result.protein * 4 + result.carbs * 4 + result.fat * 9;
+            if (result.calories > 0 && macroKcal > 0 && Math.abs(macroKcal - result.calories) / result.calories > 0.25) {
+                txt += '\n⚠️ 熱量與營養素換算差距較大，建議確認數值';
+            }
+            el.textContent = txt;
+            el.classList.remove('hidden');
+        }
+
+        function cancelAIResult() {
+            closeModal('aiResultModal');
+            state.pendingAIFood = null;
+            document.getElementById('aiDescription').value = '';
+            clearImage();
+            showAIItemsDetail(null);
+        }
+
         // 從 AI 結果加入（可選擇是否同時加入常用）
         function addFromAIAndFavorite(onlyAddToday) {
+            if (state.addingAI) return;
+            state.addingAI = true;
+            setTimeout(() => { state.addingAI = false; }, 800);
             const name = document.getElementById('aiEditName').value.trim();
             const calories = parseFloat(document.getElementById('aiEditCal').value);
             const protein = parseFloat(document.getElementById('aiEditPro').value);
