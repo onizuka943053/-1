@@ -1,5 +1,5 @@
 /* NutriTrack AI - offline cache */
-const CACHE = 'nutritrack-v2';
+const CACHE = 'nutritrack-v3';
 const ASSETS = [
   './',
   './index.html',
@@ -31,6 +31,7 @@ self.addEventListener('fetch', (event) => {
   // AI API 請求不走 cache（Gemini / Groq）
   if (url.hostname.includes('googleapis.com') && url.pathname.includes('generativelanguage')) return;
   if (url.hostname.includes('groq.com')) return;
+  if (url.hostname.includes('openfoodfacts.org')) return;
 
   // CDN 靜態資源（Chart.js、Font Awesome、字型）：快取優先，離線也能開
   const isCdn =

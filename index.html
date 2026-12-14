@@ -663,12 +663,23 @@
                     </div>
                 </div>
                 <p id="aiErrorMsg" class="text-[11px] text-amber-400 hidden"></p>
+                <p id="aiSourceInfo" class="text-[11px] leading-relaxed text-amber-300 bg-slate-900/80 border border-amber-500/30 rounded-xl p-3 hidden"></p>
+                <div id="aiItemsDetail" class="hidden text-[11px] leading-relaxed text-slate-300 bg-slate-900/80 border border-slate-700/80 rounded-xl p-3 whitespace-pre-line"></div>
+                <div class="bg-slate-900/80 border border-slate-700/80 rounded-xl p-3 space-y-2">
+                    <p class="text-[11px] font-bold text-cyan-300">查詢商家產品營養資料</p>
+                    <p class="text-[10px] leading-relaxed text-slate-400">用品牌＋產品名到 Open Food Facts（公開包裝食品資料庫）查類似產品的標示數值。只送出產品名稱關鍵字，不會送照片或 API Key。查不到時，上方數值就是 AI 估計值。</p>
+                    <div class="flex space-x-2">
+                        <input type="text" id="aiLookupQuery" placeholder="品牌 產品名稱" class="flex-1 min-w-0 bg-slate-900 border border-slate-700/80 rounded-xl p-2.5 text-white">
+                        <button type="button" id="aiLookupBtn" onclick="lookupNutritionOnline()" class="bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 border border-cyan-500/40 px-3 py-2.5 rounded-xl text-xs transition">上網查</button>
+                    </div>
+                    <p id="aiLookupStatus" class="text-[11px] leading-relaxed text-slate-400 hidden"></p>
+                    <div id="aiLookupResults" class="space-y-2"></div>
+                </div>
             </div>
             <div class="flex space-x-2.5 pt-1">
                 <button onclick="cancelAIResult()" class="flex-1 bg-slate-800 hover:bg-slate-700 text-slate-300 py-2.5 rounded-xl text-xs transition">取消</button>
-                <div id="aiItemsDetail" class="hidden text-[11px] leading-relaxed text-slate-300 bg-slate-900/80 border border-slate-700/80 rounded-xl p-3 whitespace-pre-line"></div>
-                <button onclick="addFromAIAndFavorite(false)" class="flex-1 bg-slate-700 hover:bg-slate-600 text-slate-200 py-2.5 rounded-xl text-xs transition border border-slate-600">加入並收藏</button>
-                <button onclick="addFromAIAndFavorite(true)" class="flex-1 bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-bold py-2.5 rounded-xl text-xs transition shadow-md shadow-emerald-500/20">加入今日</button>
+                <button id="aiAddFavBtn" onclick="addFromAIAndFavorite(false)" class="flex-1 bg-slate-700 hover:bg-slate-600 text-slate-200 py-2.5 rounded-xl text-xs transition border border-slate-600">加入並收藏</button>
+                <button id="aiAddTodayBtn" onclick="addFromAIAndFavorite(true)" class="flex-1 bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-bold py-2.5 rounded-xl text-xs transition shadow-md shadow-emerald-500/20">加入今日</button>
             </div>
         </div>
     </div>
@@ -818,6 +829,8 @@
             pendingAIFood: null,
             imageProcessing: false,
             addingAI: false,
+            aiLookupCandidates: [],
+            aiLookupBusy: false,
             editingLog: null    // { dateKey, index }
         };
 
@@ -855,6 +868,14 @@
                     (state.favorites || []).forEach(f => { if (f.uses === undefined) f.uses = 0; });
                 } catch (e) { console.warn(e); }
             }
+            // 暫態欄位永遠不從儲存還原：舊版曾把 addingAI=true 與照片 base64 一起存進
+            // localStorage，重新開啟後「加入今日」會被防連點旗標永久擋住、按了沒反應。
+            state.currentImageBase64 = null;
+            state.pendingAIFood = null;
+            state.imageProcessing = false;
+            state.addingAI = false;
+            state.aiLookupCandidates = [];
+            state.aiLookupBusy = false;
             const today = getLocalDateKey();
             if (!state.logs[today]) state.logs[today] = [];
             if (state.water[today] === undefined) state.water[today] = 0;
@@ -878,7 +899,19 @@
         }
 
         function saveToStorage() {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+            try {
+                // 只存持久資料。照片 base64、待確認結果與防連點旗標都是暫態：
+                // 存進去不但會讓 addingAI 卡死，照片太大還會讓 localStorage 爆容量，
+                // 造成「加入今日」在儲存時拋錯、畫面完全沒反應。
+                const { currentImageBase64, pendingAIFood, imageProcessing, addingAI,
+                        aiLookupCandidates, aiLookupBusy, ...persisted } = state;
+                localStorage.setItem(STORAGE_KEY, JSON.stringify(persisted));
+                return true;
+            } catch (e) {
+                console.error('儲存失敗', e);
+                showToast('儲存失敗：手機儲存空間可能不足，請先匯出備份再清理舊紀錄', 'error');
+                return false;
+            }
         }
 
         // ========== Modal ==========
@@ -1282,14 +1315,18 @@
         function buildFoodPrompt(desc, hasImage) {
             if (aiMode === 'label') {
                 let lp = `你是一位專業營養師。照片是食品的營養標示表，請仔細讀出標示內容：
-1. 食物名稱（產品名；看不到就用描述或寫「包裝食品」）
-2. 每份熱量（kcal）、蛋白質（g）、碳水化合物（g）、脂肪（g）
+1. 品牌與產品全名（看得到才寫；看不到品牌就留空字串，絕對不要猜品牌）
+2. 每份熱量（kcal）、蛋白質（g）、碳水化合物（g）、脂肪（g）、每份重量
+3. 條碼數字（照片看得到才寫，看不到留空）
 注意：
 - 以標示的「每份」數值為準；若標示只有每 100 公克，請換算成每份（依標示的每份重量）
 - 若使用者描述吃了幾份，請乘上份數
+- 讀不到的數值不要編造：用同類食品常見值估計，並把 confidence 調低、sourceType 寫 "estimate"；確實讀到標示才寫 "label"
+- searchQuery 給上網查詢用的關鍵字（品牌＋產品名，看得到英文名也附上）
+- confidence 是你對辨識結果的信心 0-100
 - 只回傳純 JSON，絕對不要 markdown 或多餘文字
 格式嚴格如下：
-{"name":"食物名稱","calories":數字,"protein":數字,"carbs":數字,"fat":數字}`;
+{"name":"品牌 產品全名","brand":"品牌","productName":"產品全名","searchQuery":"查詢關鍵字","barcode":"","isPackaged":true,"servingSize":"每份重量如 60g","sourceType":"label","confidence":數字,"calories":數字,"protein":數字,"carbs":數字,"fat":數字}`;
                 if (desc) lp += `\n\n使用者補充描述：${desc}`;
                 return lp;
             }
@@ -1302,10 +1339,15 @@
 參考錨點（台灣常見）：白飯1碗約280kcal/蛋白5g；滷雞腿1隻約250kcal/蛋白28g；炸雞腿1隻約350kcal；滷蛋1顆約75kcal/蛋白6g；燙青菜1份約50kcal；便當配菜約150-250kcal；珍珠奶茶大杯全糖約550kcal；無糖豆漿400ml約150kcal/蛋白14g；雞胸肉100g約165kcal/蛋白31g；麵條1份（熟）約350kcal；醬料/滷汁/湯頭的油與糖也要計入。
 注意：
 - 看不清楚的份量用台灣外食常見份量估計，不要低估油脂與糖
+- 若是包裝食品/連鎖商家產品：優先讀包裝或菜單上的品牌、產品全名與營養標示；讀得到標示數值就用標示值並把 sourceType 寫 "label"，讀不到標示才估計並寫 "estimate"
+- 品牌看不清楚就留空字串，絕對不要猜品牌或編造產品名；name 不要只寫「包裝食品」，要寫看得出的品類（例如：超商飯糰、巧克力餅乾）
+- searchQuery 給上網查詢商家產品用的關鍵字（品牌＋產品名；非包裝/商家食品留空）
+- barcode：照片看得到條碼數字才寫，否則留空
+- confidence 是你對辨識與數值的信心 0-100；估計值不要給高信心
 - 只回傳純 JSON，絕對不要 markdown 或多餘文字
 
 格式嚴格如下：
-{"name":"總名稱（例如：去皮雞腿便當 + 滷蛋）","items":[{"name":"食物","amount":"份量如150g或1碗","calories":數字,"protein":數字,"carbs":數字,"fat":數字}],"calories":總熱量,"protein":總蛋白質,"carbs":總碳水,"fat":總脂肪}`;
+{"name":"總名稱（例如：去皮雞腿便當 + 滷蛋）","brand":"品牌或空字串","productName":"產品全名或空字串","searchQuery":"查詢關鍵字或空字串","barcode":"","isPackaged":false,"servingSize":"份量說明","sourceType":"estimate","confidence":數字,"items":[{"name":"食物","amount":"份量如150g或1碗","calories":數字,"protein":數字,"carbs":數字,"fat":數字}],"calories":總熱量,"protein":總蛋白質,"carbs":總碳水,"fat":總脂肪}`;
             if (desc) prompt += `\n\n使用者補充描述：${desc}`;
             if (hasImage && !desc) prompt += `\n\n（使用者僅提供照片，請依視覺辨識）`;
             return prompt;
@@ -1330,8 +1372,17 @@
             // 有逐項明細時以逐項加總為準，避免總數與明細對不起來
             const sum = k => items.reduce((a, it) => a + it[k], 0);
             const useItems = items.length > 0;
+            const conf = Number(result.confidence);
             return {
                 name: result.name || 'AI 辨識美食',
+                brand: String(result.brand || '').trim(),
+                productName: String(result.productName || '').trim(),
+                searchQuery: String(result.searchQuery || '').trim(),
+                barcode: String(result.barcode || '').replace(/\D/g, ''),
+                isPackaged: !!result.isPackaged,
+                servingSize: String(result.servingSize || '').trim(),
+                sourceType: result.sourceType === 'label' ? 'label' : 'estimate',
+                confidence: isNaN(conf) ? null : Math.max(0, Math.min(100, Math.round(conf))),
                 items,
                 calories: Math.round(useItems ? sum('calories') : (Number(result.calories) || 0)),
                 protein: Math.round((useItems ? sum('protein') : (Number(result.protein) || 0)) * 10) / 10,
@@ -1467,7 +1518,15 @@
                     calories: result.calories,
                     protein: result.protein,
                     carbs: result.carbs || 0,
-                    fat: result.fat || 0
+                    fat: result.fat || 0,
+                    brand: result.brand || '',
+                    productName: result.productName || '',
+                    searchQuery: result.searchQuery || '',
+                    barcode: result.barcode || '',
+                    isPackaged: !!result.isPackaged,
+                    servingSize: result.servingSize || '',
+                    sourceType: result.sourceType || 'estimate',
+                    confidence: result.confidence
                 };
 
                 document.getElementById('aiEditName').value = state.pendingAIFood.name;
@@ -1476,8 +1535,15 @@
                 document.getElementById('aiEditCarbs').value = state.pendingAIFood.carbs;
                 document.getElementById('aiEditFat').value = state.pendingAIFood.fat;
                 showAIItemsDetail(result);
+                resetAILookupUI();
+                const query = state.pendingAIFood.searchQuery ||
+                    [state.pendingAIFood.brand, state.pendingAIFood.productName].filter(Boolean).join(' ');
+                document.getElementById('aiLookupQuery').value = query;
+                showAISourceInfo();
                 openModal('aiResultModal');
                 showToast((provider === 'groq' ? 'Groq' : 'Gemini') + ' 分析完成');
+                // 包裝/商家產品：自動上網查類似產品的標示數值，不等使用者按
+                if (query || state.pendingAIFood.barcode) lookupNutritionOnline(true);
             } catch (e) {
                 console.error(e);
                 const fallbackName = desc || '美味餐點';
@@ -1491,6 +1557,9 @@
                     'AI 分析失敗：' + (e.message || '未知錯誤') + '。可改用另一個引擎（設定 → 切換 Groq/Gemini），或手動修改數值後加入。';
                 document.getElementById('aiErrorMsg').classList.remove('hidden');
                 showAIItemsDetail(null);
+                resetAILookupUI();
+                document.getElementById('aiLookupQuery').value = desc;
+                setAISourceInfo('⚠️ AI 分析失敗，上方是預設估計值（500 kcal），不是辨識結果。請手動修改，或在下方輸入品牌＋產品名上網查詢。');
                 openModal('aiResultModal');
                 showToast('分析失敗，請手動調整或換引擎', 'error');
             } finally {
@@ -1516,19 +1585,202 @@
             el.classList.remove('hidden');
         }
 
+        // ========== 數值來源標示與上網查詢商家產品 ==========
+        function setAISourceInfo(txt) {
+            const el = document.getElementById('aiSourceInfo');
+            if (!el) return;
+            el.textContent = txt || '';
+            el.classList.toggle('hidden', !txt);
+        }
+
+        function confidenceText(c) {
+            if (c === null || c === undefined || isNaN(c)) return '信心：未提供';
+            const level = c >= 80 ? '高' : (c >= 55 ? '中' : '低');
+            return `信心：${level}（${c}%）`;
+        }
+
+        function showAISourceInfo() {
+            const p = state.pendingAIFood || {};
+            const serving = p.servingSize ? `份量：${p.servingSize}。` : '';
+            if (p.sourceType === 'label') {
+                setAISourceInfo(`✅ 數值來自包裝營養標示（AI 從照片讀取，請核對）。${serving}${confidenceText(p.confidence)}`);
+            } else if (p.isPackaged || p.brand || p.searchQuery) {
+                setAISourceInfo(`⚠️ 上方是 AI 估計值，不是商家標示。${serving}${confidenceText(p.confidence)}。下方會上網查類似商家產品，查到可點選套用標示數值。`);
+            } else {
+                setAISourceInfo(`⚠️ 上方是 AI 估計值（依份量推估），不是精確標示。${serving}${confidenceText(p.confidence)}`);
+            }
+        }
+
+        function resetAILookupUI() {
+            state.aiLookupCandidates = [];
+            state.aiLookupBusy = false;
+            const status = document.getElementById('aiLookupStatus');
+            const results = document.getElementById('aiLookupResults');
+            if (status) { status.textContent = ''; status.classList.add('hidden'); }
+            if (results) results.innerHTML = '';
+            const btn = document.getElementById('aiLookupBtn');
+            if (btn) { btn.disabled = false; btn.textContent = '上網查'; }
+        }
+
+        function setAILookupStatus(txt) {
+            const el = document.getElementById('aiLookupStatus');
+            if (!el) return;
+            el.textContent = txt || '';
+            el.classList.toggle('hidden', !txt);
+        }
+
+        // 把 Open Food Facts 產品整理成候選：優先每份數值，其次每100g換算每份，最後每100g
+        function normalizeOFFProduct(p) {
+            if (!p) return null;
+            const n = p.nutriments || {};
+            const num = v => (v === undefined || v === null || v === '' || isNaN(Number(v))) ? null : Number(v);
+            const name = String(p.product_name_zh || p.product_name || '').trim();
+            if (!name) return null;
+            const brand = String(p.brands || '').split(',')[0].trim();
+            const servingQty = num(p.serving_quantity);
+            let calories = num(n['energy-kcal_serving']);
+            let protein = num(n['proteins_serving']);
+            let carbs = num(n['carbohydrates_serving']);
+            let fat = num(n['fat_serving']);
+            let basis = p.serving_size ? `每份 ${p.serving_size}` : '每份';
+            if (calories === null && num(n['energy-kcal_100g']) !== null && servingQty) {
+                const r = servingQty / 100;
+                calories = num(n['energy-kcal_100g']) * r;
+                protein = num(n['proteins_100g']) !== null ? num(n['proteins_100g']) * r : null;
+                carbs = num(n['carbohydrates_100g']) !== null ? num(n['carbohydrates_100g']) * r : null;
+                fat = num(n['fat_100g']) !== null ? num(n['fat_100g']) * r : null;
+                basis = `每份約 ${servingQty}g（由每100g換算）`;
+            }
+            if (calories === null && num(n['energy-kcal_100g']) !== null) {
+                calories = num(n['energy-kcal_100g']);
+                protein = num(n['proteins_100g']);
+                carbs = num(n['carbohydrates_100g']);
+                fat = num(n['fat_100g']);
+                basis = '每 100g（非整份，請依實際份量調整）';
+            }
+            if (calories === null || calories <= 0) return null;
+            const r1 = v => v === null ? 0 : Math.round(v * 10) / 10;
+            return {
+                code: String(p.code || ''),
+                name, brand,
+                quantity: String(p.quantity || '').trim(),
+                basis,
+                calories: Math.round(calories),
+                protein: r1(protein), carbs: r1(carbs), fat: r1(fat)
+            };
+        }
+
+        async function fetchOFFJson(url) {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 12000);
+            try {
+                const res = await fetch(url, { signal: ctrl.signal, headers: { 'Accept': 'application/json' } });
+                if (!res.ok) throw new Error('查詢服務回應 ' + res.status);
+                return await res.json();
+            } finally { clearTimeout(timer); }
+        }
+
+        // 只送產品名稱關鍵字（或條碼）到 Open Food Facts，不送照片與 API Key
+        async function lookupNutritionOnline(auto) {
+            if (state.aiLookupBusy) return;
+            const query = (document.getElementById('aiLookupQuery').value || '').trim();
+            const barcode = (state.pendingAIFood && state.pendingAIFood.barcode) || '';
+            if (!query && !barcode) {
+                if (!auto) showToast('請先輸入品牌＋產品名稱再查詢', 'error');
+                return;
+            }
+            state.aiLookupBusy = true;
+            const btn = document.getElementById('aiLookupBtn');
+            if (btn) { btn.disabled = true; btn.textContent = '查詢中…'; }
+            setAILookupStatus('正在 Open Food Facts 查詢「' + (query || barcode) + '」…');
+            document.getElementById('aiLookupResults').innerHTML = '';
+            const fields = 'code,product_name,product_name_zh,brands,quantity,serving_size,serving_quantity,nutriments';
+            try {
+                let products = [];
+                if (/^\d{8,14}$/.test(barcode)) {
+                    try {
+                        const data = await fetchOFFJson(
+                            'https://world.openfoodfacts.org/api/v2/product/' + encodeURIComponent(barcode) +
+                            '.json?fields=' + encodeURIComponent(fields));
+                        if (data && data.product) products = [data.product];
+                    } catch (e) { /* 條碼查不到就改用名稱查 */ }
+                }
+                if (products.length === 0 && query) {
+                    const data = await fetchOFFJson(
+                        'https://world.openfoodfacts.org/cgi/search.pl?search_terms=' + encodeURIComponent(query) +
+                        '&search_simple=1&action=process&json=1&page_size=12&fields=' + encodeURIComponent(fields));
+                    products = (data && data.products) || [];
+                }
+                const seen = new Set();
+                state.aiLookupCandidates = products.map(normalizeOFFProduct).filter(c => {
+                    if (!c) return false;
+                    const key = (c.brand + '|' + c.name + '|' + c.calories).toLowerCase();
+                    if (seen.has(key)) return false;
+                    seen.add(key);
+                    return true;
+                }).slice(0, 6);
+                renderAILookupCandidates();
+                if (state.aiLookupCandidates.length === 0) {
+                    setAILookupStatus('查不到類似商家產品（台灣在地產品在公開資料庫收錄較少）。上方維持 AI 估計值，請依包裝標示手動核對；也可以改查詢關鍵字再查一次。');
+                } else {
+                    setAILookupStatus('找到 ' + state.aiLookupCandidates.length + ' 個類似產品，點一個套用它的標示數值（注意份量基準）：');
+                }
+            } catch (e) {
+                console.error(e);
+                setAILookupStatus('上網查詢失敗（' + (e.name === 'AbortError' ? '逾時' : (e.message || '網路錯誤')) + '）。上方維持 AI 估計值，可稍後再按「上網查」。');
+            } finally {
+                state.aiLookupBusy = false;
+                if (btn) { btn.disabled = false; btn.textContent = '上網查'; }
+            }
+        }
+
+        function renderAILookupCandidates() {
+            const box = document.getElementById('aiLookupResults');
+            box.innerHTML = '';
+            state.aiLookupCandidates.forEach((c, i) => {
+                const b = document.createElement('button');
+                b.type = 'button';
+                b.className = 'w-full text-left bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-xl p-3 transition';
+                const title = document.createElement('span');
+                title.className = 'block text-[11px] font-bold text-slate-200';
+                title.textContent = [c.brand, c.name].filter(Boolean).join(' ') + (c.quantity ? `（${c.quantity}）` : '');
+                const detail = document.createElement('span');
+                detail.className = 'block text-[11px] text-slate-400';
+                detail.textContent = `${c.basis}：${c.calories} kcal，蛋白質 ${c.protein}g，碳水 ${c.carbs}g，脂肪 ${c.fat}g`;
+                b.appendChild(title);
+                b.appendChild(detail);
+                b.addEventListener('click', () => applyOFFCandidate(i));
+                box.appendChild(b);
+            });
+        }
+
+        function applyOFFCandidate(i) {
+            const c = state.aiLookupCandidates[i];
+            if (!c) return;
+            document.getElementById('aiEditName').value = [c.brand, c.name].filter(Boolean).join(' ');
+            document.getElementById('aiEditCal').value = c.calories;
+            document.getElementById('aiEditPro').value = c.protein;
+            document.getElementById('aiEditCarbs').value = c.carbs;
+            document.getElementById('aiEditFat').value = c.fat;
+            setAISourceInfo(`✅ 數值來源：Open Food Facts 公開資料庫的產品標示資料（社群依包裝登錄，${c.basis}）。套用前請核對品牌、口味與份量是否和你吃的一致。`);
+            showToast('已套用查詢到的標示數值');
+        }
+
+
         function cancelAIResult() {
             closeModal('aiResultModal');
             state.pendingAIFood = null;
+            state.addingAI = false;
             document.getElementById('aiDescription').value = '';
             clearImage();
             showAIItemsDetail(null);
+            resetAILookupUI();
+            setAISourceInfo('');
         }
 
         // 從 AI 結果加入（可選擇是否同時加入常用）
         function addFromAIAndFavorite(onlyAddToday) {
-            if (state.addingAI) return;
-            state.addingAI = true;
-            setTimeout(() => { state.addingAI = false; }, 800);
+            if (state.addingAI) { showToast('處理中，請稍候'); return; }
             const name = document.getElementById('aiEditName').value.trim();
             const calories = parseFloat(document.getElementById('aiEditCal').value);
             const protein = parseFloat(document.getElementById('aiEditPro').value);
@@ -1539,23 +1791,35 @@
             if (isNaN(calories) || calories < 0) { showToast('熱量數值無效', 'error'); return; }
             if (isNaN(protein) || protein < 0) { showToast('蛋白質數值無效', 'error'); return; }
 
-            addLogItem(name, calories, protein, carbs, fat);
-
-            if (!onlyAddToday) {
-                // 加入常用（避免重複）
-                const exists = state.favorites.some(f => f.name === name);
-                if (!exists) {
-                    state.favorites.unshift({ name, calories, protein, carbs, fat, uses: 0 });
-                    if (state.favorites.length > 20) state.favorites.pop();
-                    saveToStorage();
+            state.addingAI = true;
+            try {
+                if (!addLogItem(name, calories, protein, carbs, fat)) {
+                    // 儲存失敗：紀錄已回滾，彈窗保持開啟讓使用者處理，不假裝成功
+                    showToast('加入失敗：無法儲存，請看上方錯誤訊息', 'error');
+                    return;
                 }
+                if (!onlyAddToday) {
+                    const exists = state.favorites.some(f => f.name === name);
+                    if (!exists) {
+                        state.favorites.unshift({ name, calories, protein, carbs, fat, uses: 0 });
+                        if (state.favorites.length > 20) state.favorites.pop();
+                        saveToStorage();
+                    }
+                }
+                closeModal('aiResultModal');
+                document.getElementById('aiDescription').value = '';
+                clearImage();
+                state.pendingAIFood = null;
+                resetAILookupUI();
+                setAISourceInfo('');
+                showToast(onlyAddToday ? `已加入當日紀錄：${name} ${Math.round(calories)} kcal` : '已加入並收藏常用');
+            } catch (e) {
+                console.error(e);
+                showToast('加入失敗：' + (e.message || '未知錯誤'), 'error');
+            } finally {
+                // 防連點只擋 800ms，且旗標不再存進 localStorage，不會卡死
+                setTimeout(() => { state.addingAI = false; }, 800);
             }
-
-            closeModal('aiResultModal');
-            document.getElementById('aiDescription').value = '';
-            clearImage();
-            state.pendingAIFood = null;
-            showToast(onlyAddToday ? '已加入當日紀錄' : '已加入並收藏常用');
         }
 
         // ========== 紀錄操作 ==========
@@ -1570,8 +1834,13 @@
                 fat: Number(fat) || 0,
                 time: new Date().toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit' })
             });
-            saveToStorage();
+            if (!saveToStorage()) {
+                state.logs[today].pop();  // 存不進去就回滾，不要畫面有、重開消失
+                renderUI();
+                return false;
+            }
             renderUI();
+            return true;
         }
 
         function addFromFavorite(name) {
